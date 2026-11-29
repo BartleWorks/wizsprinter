@@ -149,6 +149,7 @@ class Participant:
         untargetable: bool = False,
         stunned: bool = False,
         player: bool = True,
+        minion: bool = False,
         pips: int = 0,
         power_pips: int = 0,
     ):
@@ -160,6 +161,7 @@ class Participant:
         self.untargetable_ = untargetable
         self.stunned_ = stunned
         self.player = player
+        self.minion = minion
         self.pips = pips
         self.power_pips = power_pips
         self.team_id_ = 0
@@ -192,7 +194,9 @@ class Participant:
         return self.player
 
     async def is_minion(self):
-        return False
+        if isinstance(self.minion, Exception):
+            raise self.minion
+        return self.minion
 
     async def player_health(self):
         return self.health

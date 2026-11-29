@@ -94,12 +94,14 @@ is last depends on who arrived last.
 A host that knows its team's order can hand it over as `team_order`, the
 owner ids of its players in that order, to `SprintyCombat(...)` or by
 setting the attribute between rounds. A backward `ally(-N)` then counts
-through that order: the players it names come last, in its order, so
-`ally(last)` is the order's last player in the fight however the team sat.
-A player it doesn't name, someone else's wizard, comes before them in seat
-order, and a player it names who isn't in the fight is skipped. A forward
-`ally(N)` still counts the other players in seat order. With no
-`team_order`, nothing changes.
+the seats with the order's players reseated: the seats they hold are filled
+again in its order, and everyone else keeps their own seat, a minion or
+someone else's wizard. So `ally(last)` is the team's last seat, the same
+combatant on every client however the team sat: the order's last player,
+unless a minion or another wizard sits after it. A minion is never one of
+the order's players, whoever's id it carries, and a player the order names
+who isn't in the fight is skipped. A forward `ally(N)` still counts the
+other players in seat order. With no `team_order`, nothing changes.
 
 ### Group targets (require aggregation)
 
