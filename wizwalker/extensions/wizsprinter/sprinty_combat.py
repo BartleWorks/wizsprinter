@@ -1430,28 +1430,41 @@ class SprintyCombat(CombatHandler):
         return members
 
     async def get_team_in_order(self) -> List[CombatMember]:
-        """`get_team()`, counted in the host's `team_order` when it gave one.
+        """`get_team()`, with the host's players reseated in its `team_order` when it gave one.
 
         A team that isn't an Adventure Party group sits in the order it entered the
         fight, so the seats say nothing about who the host made its hitter. With an
-        order, the players it names come last, in its order, and anyone it doesn't
-        name, someone else's wizard, comes first in seat order. So `ally(last)` is the
-        order's last player in the fight, on every client, however the team sat. A
-        player named but not in the fight is skipped.
+        order, the seats its players hold are filled again in its order, and everyone
+        else keeps their own seat: a minion, or someone else's wizard. So `ally(last)`
+        is the team's last seat, the same combatant on every client however the team
+        sat: the order's last player, unless a minion or another wizard sits after it.
+        A player named but not in the fight is skipped. A minion is never one of the
+        order's players, whoever's id it carries.
         """
         team = await self.get_team()
         if not self.team_order:
             return team
         rank = {int(owner): i for i, owner in enumerate(self.team_order)}
-        named, others = [], []
-        for member in team:
-            owner = int(await (await member.get_participant()).owner_id_full())
-            if owner in rank:
+        seats, named = [], []
+        for seat, member in enumerate(team):
+            participant = await member.get_participant()
+            owner = int(await participant.owner_id_full())
+            if owner in rank and not await self._is_minion(participant):
+                seats.append(seat)
                 named.append((rank[owner], member))
-            else:
-                others.append(member)
         named.sort(key=lambda pair: pair[0])
-        return others + [member for _rank, member in named]
+        ordered = list(team)
+        for seat, (_rank, member) in zip(seats, named):
+            ordered[seat] = member
+        return ordered
+
+    @staticmethod
+    async def _is_minion(participant) -> bool:
+        """True only for a participant the game flags a minion. An unreadable flag is a player's."""
+        try:
+            return bool(await participant.is_minion())
+        except Exception:
+            return False
 
     @staticmethod
     async def _is_alive(member: CombatMember) -> bool:
