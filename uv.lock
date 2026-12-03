@@ -287,13 +287,13 @@ requires-dist = [
 dev = [
     { name = "pytest", specifier = ">=9.0" },
     { name = "pytest-asyncio", specifier = ">=1.0" },
-    { name = "wizwalker", git = "https://github.com/BartleWorks/wizwalker.git?rev=ed97af1a8d91cd74afcbccd81ae2afd10dc742f4" },
+    { name = "wizwalker", git = "https://github.com/BartleWorks/wizwalker.git?rev=19df4521a32927f29d3aa245310c35b627d983c8" },
 ]
 
 [[package]]
 name = "wizwalker"
 version = "1.8.2"
-source = { git = "https://github.com/BartleWorks/wizwalker.git?rev=ed97af1a8d91cd74afcbccd81ae2afd10dc742f4#ed97af1a8d91cd74afcbccd81ae2afd10dc742f4" }
+source = { git = "https://github.com/BartleWorks/wizwalker.git?rev=19df4521a32927f29d3aa245310c35b627d983c8#19df4521a32927f29d3aa245310c35b627d983c8" }
 dependencies = [
     { name = "aiofiles" },
     { name = "appdirs" },
