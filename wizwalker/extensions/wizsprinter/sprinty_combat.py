@@ -1699,35 +1699,6 @@ class SprintyCombat(CombatHandler):
     # and shared with the parser, which refuses any name not in it or MEMBER_ATTRIBUTES.
     _HANGING_ATTRS = hanging_attributes()
 
-    _HANGING_CATEGORY_MAP = {k: v[0] for k, v in HANGING_CATEGORIES.items()}
-
-    async def _count_hanging_effects(self, member: CombatMember, category: str, disposition: Optional[HangingDisposition]) -> int:
-        participant = await member.get_participant()
-        # Auras: engine enforces 1-per-side, but aura_effects() exposes one
-        # entry per sub-effect of a multi-effect aura spell (e.g. Punishment
-        # has 5 modify-effects → 5 entries). Treat the answer as boolean
-        # (0 or 1) so predicates like `self.beneficial_auras < 1` mean what
-        # users expect: "no aura active" vs "an aura is active".
-        if category == "auras":
-            effects = list(await participant.aura_effects())
-        else:
-            effects = list(await participant.hanging_effects())
-        type_list = self._HANGING_CATEGORY_MAP[category]
-        count = 0
-        for effect in effects:
-            etype = await effect.effect_type()
-            if etype not in type_list:
-                continue
-            if disposition is not None:
-                edisp = await effect.disposition()
-                if edisp != HangingDisposition.both and edisp != disposition:
-                    continue
-            count += 1
-        if category == "auras":
-            count = 1 if count > 0 else 0
-        _dbg(f"[COND-DBG] _count_hanging_effects: category={category}, disposition={disposition}, total_effects={len(effects)}, matched={count}")
-        return count
-
     def _compare(self, actual: float, op: ComparisonOp, val: float) -> bool:
         if op is ComparisonOp.lt:
             return actual < val
@@ -1747,7 +1718,7 @@ class SprintyCombat(CombatHandler):
         # Check for hanging effect pseudo-attributes first
         if condition.attribute in self._HANGING_ATTRS:
             category, disposition = self._HANGING_ATTRS[condition.attribute]
-            return float(await self._count_hanging_effects(member, category, disposition))
+            return float(await self._count_member_hanging(member, category, disposition))
 
         # The parser refuses any other name, but a Condition built in code isn't parsed.
         if condition.attribute not in MEMBER_ATTRIBUTES:
@@ -2122,33 +2093,91 @@ class SprintyCombat(CombatHandler):
             return [("target", HangingDisposition.beneficial)]
         return [("caster", HangingDisposition.harmful)]
 
-    async def _count_member_hanging(self, member: CombatMember, category: str, disposition: HangingDisposition) -> int:
-        """Count hanging effects on a member matching category ('charm'/'ward'/
-        'over_time'/'auras') + disposition. Effects with disposition=both count
-        for either beneficial or harmful queries. Auras live on a separate
-        participant collection (aura_effects) and must be combined with the
-        main hanging_effects list."""
+    async def _count_member_hanging(self, member: CombatMember, category: str, disposition: Optional[HangingDisposition]) -> int:
+        """How many of a category's effects ('charms', 'wards', 'over_time', 'auras')
+        hang on `member`, on `disposition`'s side, or on either side for None.
+
+        What a condition such as `ally(last).harmful_charms` counts, and what a
+        gambit or clear verb reads. Which side an effect is on is
+        `_effect_disposition`'s call; one it can't tell counts for either.
+
+        Auras live in their own list. A side holds one at a time, but
+        `aura_effects()` gives one entry per effect of it (Punishment's five), so an
+        aura counts 0 or 1 and is judged whole, by `_aura_disposition`.
+        """
         type_list = self._CATEGORY_TO_LIST[category]
         participant = await member.get_participant()
-        # Auras: see _count_hanging_effects — engine caps at 1 per side, but
-        # aura_effects exposes one entry per sub-effect of a multi-effect
-        # spell. Clamp to boolean so gambit/clear `min_count` behave sanely
-        # (only 0 or 1 ever holds for auras).
         if category == "auras":
-            hanging = list(await participant.aura_effects())
+            effects = [e for e in await participant.aura_effects() if await e.effect_type() in type_list]
+            if not effects:
+                count = 0
+            elif disposition is None:
+                count = 1
+            else:
+                side = await self._aura_disposition(effects)
+                count = 1 if side in (HangingDisposition.both, disposition) else 0
         else:
-            hanging = list(await participant.hanging_effects())
-        count = 0
-        for h in hanging:
-            if (await h.effect_type()) not in type_list:
-                continue
-            d = await h.disposition()
-            if d != HangingDisposition.both and d != disposition:
-                continue
-            count += 1
-        if category == "auras":
-            count = 1 if count > 0 else 0
+            count = 0
+            for effect in await participant.hanging_effects():
+                etype = await effect.effect_type()
+                if etype not in type_list:
+                    continue
+                if disposition is not None:
+                    side = await self._effect_disposition(effect, etype)
+                    if side not in (HangingDisposition.both, disposition):
+                        continue
+                count += 1
+        _dbg(f"[COND-DBG] _count_member_hanging: category={category}, disposition={disposition}, matched={count}")
         return count
+
+    #: Effect types whose side their type alone decides, whatever their param.
+    _FIXED_DISPOSITION = {
+        SpellEffects.damage_over_time: HangingDisposition.harmful,
+        SpellEffects.heal_over_time: HangingDisposition.beneficial,
+    }
+
+    @classmethod
+    async def _effect_disposition(cls, effect, effect_type: SpellEffects) -> HangingDisposition:
+        """Whether a hanging effect helps or hurts whoever holds it.
+
+        Not by its own `disposition`, which reads `both` on a blade as on a weakness:
+        `harmful_charms` counted a hitter's blade, so a Purge waiting on a debuff
+        was cast on every bladed hitter. A damage or heal over time says by its
+        type, and a modifier by the sign of its param, as `_HOLDER_SIGN` reads it: a
+        blade and a weakness are both `modify_outgoing_damage`, at + and -. Only an
+        effect neither tells (a school conversion, a param of 0) is left to its
+        `disposition`, where `both` counts for either side.
+        """
+        fixed = cls._FIXED_DISPOSITION.get(effect_type)
+        if fixed is not None:
+            return fixed
+        sign = cls._HOLDER_SIGN.get(effect_type)
+        if sign is not None:
+            value = sign * await effect.effect_param()
+            if value > 0:
+                return HangingDisposition.beneficial
+            if value < 0:
+                return HangingDisposition.harmful
+        return await effect.disposition()
+
+    @classmethod
+    async def _aura_disposition(cls, effects) -> HangingDisposition:
+        """Whether an aura, given as its effects, helps or hurts whoever holds it.
+
+        By its strongest effect, as `_aura_value` reads it, so Frenzy, +40% outgoing
+        and +30% incoming, is a beneficial aura. One with no signed effect is left to
+        its effects' `disposition`: the first that isn't `both`, else `both`.
+        """
+        value = await cls._aura_value(effects)
+        if value > 0:
+            return HangingDisposition.beneficial
+        if value < 0:
+            return HangingDisposition.harmful
+        for effect in effects:
+            side = await effect.disposition()
+            if side != HangingDisposition.both:
+                return side
+        return HangingDisposition.both
 
     async def _conversion_matches_verb(
         self,
@@ -2482,9 +2511,10 @@ class SprintyCombat(CombatHandler):
                     return True
         return not saw_any
 
-    #: How an aura effect's param reads for whoever holds it: positive helps the
-    #: holder. More incoming damage hurts, more outgoing damage or healing helps.
-    _AURA_SIGN = {
+    #: How a modifier's param reads for whoever holds it, aura, charm or ward: positive
+    #: helps the holder. More incoming damage hurts (a trap), less helps (a shield);
+    #: more outgoing damage or healing helps (a blade), less hurts (a weakness).
+    _HOLDER_SIGN = {
         SpellEffects.modify_incoming_damage: -1,
         SpellEffects.modify_incoming_damage_flat: -1,
         SpellEffects.modify_incoming_damage_over_time: -1,
@@ -2510,7 +2540,7 @@ class SprintyCombat(CombatHandler):
         """
         best = 0
         for effect in effects:
-            sign = cls._AURA_SIGN.get(await effect.effect_type(), 0)
+            sign = cls._HOLDER_SIGN.get(await effect.effect_type(), 0)
             value = sign * await effect.effect_param()
             if abs(value) > abs(best):
                 best = value
