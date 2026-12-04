@@ -189,12 +189,20 @@ effect list at runtime. No `max_` counterpart (don't use with `%`).
 | `beneficial_auras`    | 1 while a positive aura is up (Amplify, Fortify)      |
 | `harmful_auras`       | 1 while a negative aura is up                         |
 
-Disposition matching follows the game's logic: an effect with disposition
-`both` matches either `beneficial` or `harmful` queries.
+Whether an effect is beneficial or harmful is read from what it does to whoever
+holds it, not from its own disposition, which reads `both` on a blade as on a
+weakness. A damage or heal over time is harmful or beneficial by its type. A
+modifier goes by the sign of its value: a blade and a weakness are both outgoing
+damage, at +35% and -25%, and a shield and a trap both incoming damage, at -50%
+and +30%. Only an effect neither tells apart, such as a school conversion,
+counts for both `beneficial_` and `harmful_`. So
+`?(ally(last).harmful_charms > 0) "Purge" @ ally(last)` waits for a real debuff,
+however many blades the hitter carries.
 
 An aura counts once however many effects it carries, since a side holds one
 aura at a time: `?(self.beneficial_auras == 0) any<aura> @ self` casts an aura
-only while none is up. Each name also takes a singular form (`charm`, `ward`,
+only while none is up. It is judged by its strongest effect, so Frenzy, +40%
+outgoing and +30% incoming, is a beneficial aura. Each name also takes a singular form (`charm`, `ward`,
 `ot`, `aura`, with or without the prefix).
 
 ## Operators
