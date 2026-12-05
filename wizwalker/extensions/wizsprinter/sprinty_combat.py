@@ -1000,6 +1000,9 @@ class SprintyCombat(CombatHandler):
         self._caching_members = False
         self._members_cache: Optional[List[CombatMember]] = None
         self._client_member_cache: Optional[CombatMember] = None
+        # Whether this round already waited out COMBATANTS_SETTLE_TIMEOUT for the
+        # combatants to read whole (see _read_whole_members).
+        self._members_settle_spent = False
 
     async def handle_combat(self):
         self.turn_adjust = 0
@@ -1116,25 +1119,78 @@ class SprintyCombat(CombatHandler):
     # --- The combatants, read once a round ------------------------------------
     # Each lookup used to search the whole UI for the combatant windows, and
     # get_allies, get_enemies and get_team did it twice, through
-    # get_client_member. They cannot change during the planning phase, so within
-    # handle_round the first read serves the rest. A lookup that misses forgets
-    # them, so its retries still see a member who has only just appeared.
+    # get_client_member. So within handle_round the first read serves the rest.
+    # A lookup that misses forgets them, so its retries still see a member who
+    # has only just appeared.
+    #
+    # The game can rebuild the combatant windows during a planning phase, and a
+    # window it has rebuilt no longer reads a participant: every read of that
+    # member then raises MemoryInvalidated. So a read is cached only once every
+    # member in it reads a participant, and the cache is checked the same way
+    # each time it is served. A Sinek Spawn fight in Monster Chasm rebuilt them
+    # early in a round, and a cache filled before that failed the round.
 
     def _forget_members(self) -> None:
         self._members_cache = None
         self._client_member_cache = None
 
+    @staticmethod
+    async def _reads_participant(member: CombatMember) -> bool:
+        """Whether the game still has the combatant this member was read as."""
+        try:
+            await member.get_participant()
+        except Exception:
+            return False
+        return True
+
+    async def _all_read_participants(self, members: List[CombatMember]) -> bool:
+        for member in members:
+            if not await self._reads_participant(member):
+                return False
+        return True
+
+    async def _read_whole_members(self) -> Tuple[List[CombatMember], bool]:
+        """The combatants, read again until every one reads a participant, and whether
+        they all did.
+
+        Waits up to COMBATANTS_SETTLE_TIMEOUT once a round. A round that has already
+        waited that long without a whole read gets a single read each time instead, so
+        combatants that never read whole cannot stall each of its lookups.
+        """
+        members: List[CombatMember] = []
+
+        async def _whole() -> bool:
+            nonlocal members
+            members = await super(SprintyCombat, self).get_members()
+            return await self._all_read_participants(members)
+
+        if self._members_settle_spent:
+            whole = await _whole()
+            return members, whole
+        if await _poll(_whole, COMBATANTS_SETTLE_TIMEOUT, COMBATANTS_SETTLE_INTERVAL):
+            return members, True
+        self._members_settle_spent = True
+        self.trace("  the combatants did not read whole within %.1f s", COMBATANTS_SETTLE_TIMEOUT)
+        return members, False
+
     async def get_members(self) -> List[CombatMember]:
+        if not self._caching_members:
+            return await super().get_members()
         if self._members_cache is not None:
-            return self._members_cache
-        members = await super().get_members()
-        if self._caching_members and members:
+            if await self._all_read_participants(self._members_cache):
+                return self._members_cache
+            self.trace("  a combatant read earlier this round is gone; reading them again")
+            self._forget_members()
+        members, whole = await self._read_whole_members()
+        if members and whole:
             self._members_cache = members
         return members
 
     async def get_client_member(self, *, retries: int = 5, sleep_time: float = 0.5) -> CombatMember:
         if self._client_member_cache is not None:
-            return self._client_member_cache
+            if await self._reads_participant(self._client_member_cache):
+                return self._client_member_cache
+            self._forget_members()
         for _ in range(retries):
             for member in await self.get_members():
                 if await member.is_client():
@@ -3280,6 +3336,7 @@ class SprintyCombat(CombatHandler):
     async def handle_round(self):
         # The combatants are read once for the round; see get_members.
         self._forget_members()
+        self._members_settle_spent = False
         self._caching_members = True
         self.turn_acted = False
         try:
