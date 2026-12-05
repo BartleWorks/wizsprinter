@@ -10,7 +10,7 @@ from wizwalker.combat import CombatMember
 from wizwalker.combat.card import CombatCard
 from wizwalker.memory import EffectTarget, SpellEffects, DynamicSpellEffect
 from wizwalker.memory.memory_objects.spell_effect import CompoundSpellEffect, ConditionalSpellEffect, HangingConversionSpellEffect, RandomSpellEffect, VariableSpellEffect
-from wizwalker.memory.memory_objects.enums import WindowFlags, HangingDisposition, HangingEffectType, EffectTarget
+from wizwalker.memory.memory_objects.enums import DuelPhase, WindowFlags, HangingDisposition, HangingEffectType, EffectTarget
 from wizwalker.memory.memory_objects.conditionals import charm_effect_types, ward_effect_types, over_time_effect_types, aura_effect_types
 
 from .combat_backends.combat_config_parser import TargetType, TargetData, MoveConfig, TemplateSpell \
@@ -290,6 +290,16 @@ CAST_ATTEMPTS = 3
 #: nowhere.
 COMBATANTS_SETTLE_TIMEOUT = 1.0
 COMBATANTS_SETTLE_INTERVAL = 0.1
+
+#: How many times a round is played again when a combatant it read was rebuilt under it,
+#: and the pause before each replay. The round's combatants are checked each time they are
+#: served (see get_members), but the game can still rebuild one between that check and the
+#: read that follows it, and the read raises MemoryInvalidated. A read a moment later is
+#: whole. Without a replay the raise ended the wizard's combat, as it did in a Sinek Spawn
+#: fight in Monster Chasm. Only a round whose turn is not yet spent is played again: once
+#: it has cast at a combatant or passed, it raises as before.
+ROUND_REPLAYS = 3
+ROUND_REPLAY_PAUSE = 0.2
 
 #: The targets that name an enemy. A miss on one is read again when the fight reads as
 #: having no enemy that can be hit.
@@ -1003,6 +1013,11 @@ class SprintyCombat(CombatHandler):
         # Whether this round already waited out COMBATANTS_SETTLE_TIMEOUT for the
         # combatants to read whole (see _read_whole_members).
         self._members_settle_spent = False
+        # Whether this round has cast at a combatant or passed, which ends the wizard's turn,
+        # and whether its start is counted, which a replay does not count again (see
+        # handle_round).
+        self._turn_spent = False
+        self._round_counted = False
 
     async def handle_combat(self):
         self.turn_adjust = 0
@@ -1240,6 +1255,7 @@ class SprintyCombat(CombatHandler):
 
     async def pass_button(self):
         self.was_pass = True
+        self._turn_spent = True
         await super().pass_button()
 
     async def get_cards(self) -> List[CombatCard]:  # extended to sort by enchanted
@@ -2793,6 +2809,7 @@ class SprintyCombat(CombatHandler):
 
                 card = CombatCard(self, wnd)
                 if await card.is_castable():
+                    self._turn_spent = True
                     await card.cast(target)
                     self.turn_acted = True
                     await asyncio.sleep(self.config.cast_time*2)
@@ -3055,6 +3072,7 @@ class SprintyCombat(CombatHandler):
                         self.trace("  cast %s (slot %s) at %s", await self.describe_card(to_cast),
                                    await self.slot_of(to_cast), await self.describe_target(target))
                     cards_before = len(await self.get_cards())
+                    self._turn_spent = True
                     await to_cast.cast(target, sleep_time=self.config.cast_time*2)
                     self.turn_acted = True
                     await asyncio.sleep(self.config.cast_time) # give it some time for card list to update
@@ -3334,16 +3352,57 @@ class SprintyCombat(CombatHandler):
         self.turn_adjust -= 1
 
     async def handle_round(self):
+        """Play the round, and play it again when a combatant is rebuilt under it (ROUND_REPLAYS).
+
+        A replay keeps what the round did before the raise: a fuse, a draw or a discard is
+        in the hand it reads, and the round's start, its fizzle check and card count
+        included, is counted once. The priority walk starts over.
+        """
+        self.turn_acted = False
+        self._turn_spent = False
+        self._round_counted = False
+        replays = 0
+        while True:
+            # What the walk moves, put back for a replay to walk again from.
+            rel_round_offset, held_enchants = self.rel_round_offset, list(self.held_enchants)
+            try:
+                await self._play_round_reading_members()
+                return
+            except wizwalker.errors.MemoryInvalidated as exc:
+                if self._turn_spent or replays >= ROUND_REPLAYS:
+                    raise
+                replays += 1
+                logger.info("%sA combatant was rebuilt mid-round (%s); playing the round again (%d of %d)",
+                            self.log_tag and self.log_tag + " ", exc, replays, ROUND_REPLAYS)
+            self.rel_round_offset, self.held_enchants = rel_round_offset, held_enchants
+            await asyncio.sleep(ROUND_REPLAY_PAUSE)
+            if not await self._still_planning():
+                # The planning timer ran out: the round passes on its own, as one with no cast.
+                self.trace("the planning phase ended before the round could be played again")
+                self._end_round()
+                return
+
+    async def _play_round_reading_members(self):
         # The combatants are read once for the round; see get_members.
         self._forget_members()
         self._members_settle_spent = False
         self._caching_members = True
-        self.turn_acted = False
         try:
             await self._play_round()
         finally:
             self._caching_members = False
             self._forget_members()
+
+    async def _still_planning(self) -> bool:
+        try:
+            return await self.client.duel.duel_phase() == DuelPhase.planning
+        except Exception:
+            return False
+
+    def _end_round(self) -> None:
+        """What a played round leaves for the next one's fizzle check."""
+        self.had_first_round = True
+        self.prev_card_count = self.cur_card_count
 
     async def _play_round(self):
         # try:
@@ -3360,19 +3419,23 @@ class SprintyCombat(CombatHandler):
                 _dbg_names = [await c.name() for c in _dbg_castable]
                 _dbg(f"[MT-DBG] castable cards: {_dbg_names}")
             await self._inspect_deck_once()
-            # Read before anything is cast: whether the refill filled the hand.
-            self.round_start_hand = len(await self.get_cards())
-            self.cur_card_count = self.round_start_hand + (await self.get_card_counts())[0]
-                
-            if not self.had_first_round:
-                current_round = real_round - 1
-                if current_round > 0:
-                    self.turn_adjust -= current_round
-            else:
-                if self.cur_card_count >= self.prev_card_count and not self.was_pass:
-                    self.trace("round %d: no card left the hand last round; counted as a fizzle", real_round)
-                    await self.on_fizzle()
-            self.was_pass = False
+            # Counted once a round. A replay (handle_round) would count the first round's
+            # offset and the fizzle check twice, and read a hand its own fuse had changed.
+            if not self._round_counted:
+                # Read before anything is cast: whether the refill filled the hand.
+                self.round_start_hand = len(await self.get_cards())
+                self.cur_card_count = self.round_start_hand + (await self.get_card_counts())[0]
+
+                if not self.had_first_round:
+                    current_round = real_round - 1
+                    if current_round > 0:
+                        self.turn_adjust -= current_round
+                else:
+                    if self.cur_card_count >= self.prev_card_count and not self.was_pass:
+                        self.trace("round %d: no card left the hand last round; counted as a fizzle", real_round)
+                        await self.on_fizzle()
+                self.was_pass = False
+                self._round_counted = True
             current_round = (real_round - 1 + self.turn_adjust + self.rel_round_offset)
                         
             # Issue: #3. Need to make sure it's valid
@@ -3415,5 +3478,4 @@ class SprintyCombat(CombatHandler):
                         self.trace("no line for this round: pass")
                         await self.pass_button()
 
-                self.had_first_round = True  # might go bad on throw
-                self.prev_card_count = self.cur_card_count
+                self._end_round()

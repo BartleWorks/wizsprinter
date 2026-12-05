@@ -26,7 +26,7 @@ from wizwalker.combat import CombatMember
 from wizwalker.combat.card import CombatCard
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat
 from wizwalker.memory import EffectTarget, SpellEffects
-from wizwalker.memory.memory_objects.enums import HangingDisposition
+from wizwalker.memory.memory_objects.enums import DuelPhase, HangingDisposition
 
 # ---------------------------------------------------------------------------
 # Effects
@@ -432,6 +432,16 @@ class _MouseHandler:
         return False
 
 
+class _Duel:
+    """The duel's phase, planning until a test sets `phase`."""
+
+    def __init__(self) -> None:
+        self.phase = DuelPhase.planning
+
+    async def duel_phase(self):
+        return self.phase
+
+
 def fake_combat(
     hand: list,
     *,
@@ -459,7 +469,7 @@ def fake_combat(
         member.participant.player = False
     members = team + list(enemies)
 
-    client = SimpleNamespace(mouse_handler=_MouseHandler())
+    client = SimpleNamespace(mouse_handler=_MouseHandler(), duel=_Duel())
     sprinty = SprintyCombat(client, provider or SimpleNamespace(cast_time=0))
     sprinty.held_enchants = list(held)
     sprinty.passes = 0
@@ -485,6 +495,7 @@ def fake_combat(
 
     async def pass_button():
         sprinty.was_pass = True
+        sprinty._turn_spent = True
         sprinty.passes += 1
 
     sprinty.get_cards = get_cards
